@@ -127,7 +127,10 @@ DESCRIPTIONS = {
                  "ITRF2020 latitude and longitude", "m"),
     "geometry.x": ("x in EPSG:3413 (Arctic) or EPSG:3031 (AA)", "m"),
     "geometry.y": ("y in EPSG:3413 (Arctic) or EPSG:3031 (AA)", "m"),
-    "delta_time": ("time of the measurement: GPS seconds since 2018-01-01T00:00:00 UTC, as in ICESat-2", "s"),
+    "delta_time": ("time of the measurement: GPS seconds since 2018-01-01T00:00:00 UTC, as ICESat-2 delta_time.  "
+                   "Leap seconds are counted: from 2017-01-01 on this is the UTC seconds since 2018-01-01; before, "
+                   "it is more negative than the UTC difference by the leap seconds in between (up to 10 s).  See "
+                   "'time' in the altimetry_data metadata, and altimetryData.timeref for conversions", "s"),
     "h": ("height above the WGS84 ellipsoid in ITRF2020 at the epoch of the measurement", "m"),
     "dh_frame": ("h minus the height in the source reference frame and ellipsoid: the correction that was applied",
                  "m"),

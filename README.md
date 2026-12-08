@@ -41,6 +41,11 @@ python scripts/estimate.py --granules .../inventory/granules.parquet --download_
   (see Provenance in the format spec).
 * Each data file's columns carry descriptions and units (Arrow field metadata, the `altimetry_data` metadata,
   and GDAL's `gdal:schema`, so they show in QGIS).
+* The time conventions (`delta_time`, leap seconds, year files, conversions, and where each sensor's times come
+  from) are in the `time` entry of each file's `altimetry_data` metadata and of each `manifest.json`, and in the
+  Time section of the format spec.  `build_database.py` also writes `{root}/README.md` (the databases, time,
+  frames, and how to read them) beside a copy of the format spec; `--docs_only` rewrites just the manifests and
+  README of databases already built.
 * `altimetryData.read.read_granule(root, granule_id)` reads every point of one raw granule through the granule
   index, which lists the row groups holding each granule (0.15-0.6 s for an ATM or LVIS granule).
 * `altimetryData.read.read_box(root, sensors, "reduced", region, bds=[[xmin, xmax], [ymin, ymax]])` (or

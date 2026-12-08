@@ -3,11 +3,12 @@
 Assemble processed partitions into the database.
 
     python scripts/build_database.py --granules granules.parquet [--root /Volumes/ice1/ben/oib_database/parquet]
-        [--work_root ROOT_work] [--sensors ...] [--years ...] [--workers 8] [--keep_partitions]
+        [--work_root ROOT_work] [--sensors ...] [--years ...] [--workers 8] [--keep_partitions] [--docs_only]
 
 For every sensor/resolution/region/year with partitions this writes the optimized data file and its statistics
 file, then writes {root}/granules.parquet (the inventory plus the per-granule processing results: reference
-frame and its source, point counts) and a manifest.json per sensor and resolution.
+frame and its source, point counts), a manifest.json per sensor and resolution, and {root}/README.md with a
+copy of docs/database_format.md (altimetryData.readme).  --docs_only rewrites only the manifests and the README.
 """
 
 import argparse
@@ -24,6 +25,7 @@ from altimetryData import database as db
 from altimetryData import granule as gr
 from altimetryData import exclusions, provenance
 from altimetryData import schema as sc
+from altimetryData import readme, timeref
 from altimetryData.collections import REGIONS
 
 
@@ -100,6 +102,7 @@ def write_manifest(root, sensor, resolution, table):
         "delta_encoded": sorted(sc.DELTA_COLUMNS),
         "vertical_reference": "WGS84 ellipsoid, ITRF2020",
         "time_reference": "delta_time: GPS seconds since 2018-01-01T00:00:00 UTC",
+        "time": timeref.time_metadata(sensor),
         "footer_statistics": sc.FOOTER_STATS,
         "reduction": gr.REDUCE_PARAMS.get(sensor) if resolution == "reduced" else None,
         "code": provenance.code_info(),
@@ -131,6 +134,8 @@ def main():
     parser.add_argument("--allow_incomplete", action="store_true",
                         help="build sensor/years even if some of their granules have not been processed")
     parser.add_argument("--allow_dirty", action="store_true", help="build from uncommitted or unpushed code")
+    parser.add_argument("--docs_only", action="store_true",
+                        help="build nothing: rewrite the manifests and README of the databases already built")
     args = parser.parse_args()
     code = provenance.require_committed(args.allow_dirty)
     print(f"code: {code['repository']} commit {code['commit']} (dirty: {code['dirty']})", flush=True)
@@ -153,6 +158,8 @@ def main():
                   f"processed (building now would leave them out and delete the partitions)", flush=True)
             continue
         jobs.append((sensor, resolution, region, int(year)))
+    if args.docs_only:
+        jobs = []
     print(f"{len(jobs)} database files to build", flush=True)
     table = granule_table(work_root, granules)
     commits = {}
@@ -169,11 +176,14 @@ def main():
             r = future.result()
             print(f"{job}: {r['bytes'] / 1e6:.1f} MB, build {r['build_s']:.0f}s, stats {r['stats_s']:.0f}s", flush=True)
 
-    table.to_parquet(os.path.join(args.root, "granules.parquet"))
+    if not args.docs_only:
+        table.to_parquet(os.path.join(args.root, "granules.parquet"))
     for sensor, resolutions in sc.RESOLUTIONS.items():
         for resolution in resolutions:
             if os.path.isdir(os.path.join(args.root, sensor, resolution, "data")):
                 write_manifest(args.root, sensor, resolution, table)
+    title = "Airborne and satellite laser altimetry over Greenland and Antarctica (altimetryData)"
+    print(f"wrote {readme.write_readme(args.root, title=title)}", flush=True)
 
 
 if __name__ == "__main__":
