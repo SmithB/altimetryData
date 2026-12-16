@@ -187,6 +187,14 @@ def test_year_file_from_previous_version(tmp_path):
     assert dup["problems"]["duplicate_segments"] == second["cycles"]["12"]["rows"]
 
 
+def test_tile_files(tmp_path):
+    for n in ("E-200000_N-2300000.h5", "E0_N100000.h5", "GeoIndex.h5", "tilingSchema.json", "E1_N2.h5.tmp"):
+        (tmp_path / n).write_text("x")
+    assert [os.path.basename(f) for f in atl06t.tile_files(str(tmp_path))] == ["E-200000_N-2300000.h5",
+                                                                              "E0_N100000.h5"]
+    assert atl06t.cycle_fingerprint(str(tmp_path))["tiles"] == 2
+
+
 def test_versions(tmp_path):
     root = str(tmp_path)
     v1 = atl06t.make_version(root, "v2026-01-01")

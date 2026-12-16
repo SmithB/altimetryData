@@ -145,6 +145,7 @@ CYCLE_STARTS = {
 CALENDAR_MARGIN = np.timedelta64(3, "D")   # the calendar gives dates, not times
 UNIX_2018_S = 1514764800
 
+_TILE_RE = re.compile(r"^E-?\d+_N-?\d+\.h5$")    # pointCollection tiles (not GeoIndex.h5)
 _DATA_RE = re.compile(r"^ATL06T_(?P<year>\d{4})(?:_C(?P<cycle>\d{2}))?_S(?P<cell>[0-9A-F]{16})\.parquet$")
 
 
@@ -326,6 +327,19 @@ def status_path(work, cycle, tile):
     return os.path.join(work, "status", f"C{int(cycle):02d}", f"{tile}.json")
 
 
+def disable_huge_pages():
+    """
+    turn off transparent huge pages for this process and its children (Linux).  numpy asks for huge pages on large
+    arrays; with THP defrag set to madvise, each page fault on a fragmented machine can stall in memory compaction,
+    which made the build's large allocations ten times slower
+    """
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(41, 1, 0, 0, 0)          # PR_SET_THP_DISABLE
+    except (OSError, AttributeError):
+        pass
+
+
 def _write_json(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path + ".tmp", "w") as fh:
@@ -356,20 +370,22 @@ def extract_tile(path, cycle, work, region):
         year = year_of_ns(tns)
         cell7 = s2.parent(table.column("cell_id").to_numpy(), TILE_LEVEL)
         gnum = cols["source_file_num"].astype(np.int64)
-        order = np.lexsort((cell7, year))
-        year, cell7, gnum = year[order], cell7[order], gnum[order]
-        table = table.take(pa.array(order))
-        brk = np.flatnonzero((np.diff(year) != 0) | (np.diff(cell7) != 0)) + 1
-        for a, b in zip(np.r_[0, brk], np.r_[brk, n]):
-            out = partition_path(work, year[a], cell7[a], cycle, tile)
+        # a tile touches a few (year, cell) groups: filter each one out (sequential copies, in tile order)
+        key = year.astype(np.uint64) << np.uint64(48) | (cell7 >> np.uint64(44))
+        for k in np.unique(key):
+            sel = key == k
+            y, c = int(year[sel][0]), int(cell7[sel][0])
+            out = partition_path(work, y, c, cycle, tile)
             os.makedirs(os.path.dirname(out), exist_ok=True)
-            granules = sorted(names.get(int(g), f"unknown_source_file_{int(g)}") for g in np.unique(gnum[a:b]))
-            sub = table.slice(a, b - a)
+            granules = sorted(names.get(int(g), f"unknown_source_file_{int(g)}") for g in np.unique(gnum[sel]))
+            sub = table.filter(pa.array(sel))
             sub = sub.replace_schema_metadata({"atl06t_partition": json.dumps(
                 {"tile": tile, "cycle": int(cycle), "granules": granules})})
-            pq.write_table(sub, out + ".tmp", compression="zstd")
+            # partitions are read once: fast compression, no dictionaries or statistics
+            pq.write_table(sub, out + ".tmp", compression="zstd", compression_level=1, use_dictionary=False,
+                           write_statistics=False)
             os.replace(out + ".tmp", out)
-            rec["partitions"][os.path.relpath(out, work)] = int(b - a)
+            rec["partitions"][os.path.relpath(out, work)] = int(sel.sum())
         rec["years"] = sorted(int(v) for v in np.unique(year))
         rec["time_ns_min"], rec["time_ns_max"] = int(tns.min()), int(tns.max())
         rec["granules"] = len(set(names.get(int(g)) for g in np.unique(gnum)))
@@ -728,12 +744,17 @@ def tile_cycles(tile_root):
     return dict(sorted(out.items()))
 
 
+def tile_files(cycle_dir):
+    """the tiles (E{x}_N{y}.h5) of a cycle directory, which may also hold GeoIndex.h5 and tilingSchema.json"""
+    return sorted(os.path.join(cycle_dir, n) for n in os.listdir(cycle_dir) if _TILE_RE.match(n))
+
+
 def cycle_fingerprint(cycle_dir):
     """sha1 of the name, size, and mtime of every tile of a cycle, the tile count and bytes, and the newest mtime"""
     entries = []
     with os.scandir(cycle_dir) as it:
         for e in it:
-            if e.name.endswith(".h5") and e.is_file():
+            if _TILE_RE.match(e.name) and e.is_file():
                 st = e.stat()
                 entries.append((e.name, st.st_size, st.st_mtime_ns))
     entries.sort()

@@ -40,6 +40,7 @@ DOC = os.path.join(provenance.REPO_DIR, "docs", "atl06t_format.md")
 
 def _init_worker():
     import pyarrow as pa
+    atl06t.disable_huge_pages()
     pa.set_cpu_count(1)
     pa.set_io_thread_count(1)
 
@@ -295,6 +296,7 @@ def main():
     p.add_argument("--dry_run", action="store_true", help="print the plan and stop")
     args = p.parse_args()
     args.release = args.release or os.path.basename(os.path.normpath(args.tiles))
+    atl06t.disable_huge_pages()
     code = provenance.require_committed(args.allow_dirty)
     t_start = time.time()
     P = plan(args)
@@ -336,7 +338,7 @@ def main():
     extract = {}
     statuses = {c: {} for c in P["dirty"]}
     for c in P["dirty"]:
-        tiles = sorted(glob.glob(os.path.join(P["cycles"][c], "*.h5")), key=os.path.getsize, reverse=True)
+        tiles = sorted(atl06t.tile_files(P["cycles"][c]), key=os.path.getsize, reverse=True)
         todo = []
         for t in tiles:
             sp = atl06t.status_path(args.work, c, os.path.basename(t)[:-3])
