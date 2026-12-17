@@ -329,6 +329,8 @@ One command per region builds the first version and every update (`scripts/build
 5. **Read** in chunks of 2 row groups across the threads, so one large file does not serialize the read.  Keep
    the rows inside the box and time range, and return a `pointCollection.data`.
    * `exclude_incomplete=True` drops cycles marked incomplete.
+   * `cells=` (S2 cell ids, e.g. from `cells_for_points`) limits the files, row groups, and rows to a
+     footprint within the box.
 
 ### altimetryFit
 
@@ -361,6 +363,36 @@ In a fit's geoIndex json, replace the `"ICESat2"` entry with
   * With the blockmedian off, nothing differs beyond the rounding.
   * `read_ICESat2` took 251 s from the tiles and 68 s from the database (one thread, while the full build
     loaded the machine).  Most of the 68 s is the processing after the read.
+* **`fit_DEM_bias`** (DEM jitter, stripe, and plane biases against ICESat-2).
+  * **Choosing the database.**  `--ATL06T` names a release directory (`/Volumes/ice1/ben/ATL06T/007`), from
+    which `-H` picks the Arctic or Antarctic database, or one region's root.  It replaces the ICESat-2
+    entries of `-g`, which is now optional.  `--ATL06T_version` reads a version or pin; by default the fit
+    pins the version current when it starts.
+  * **Records.**  A database whose CRS does not match `-H` is refused.  The summary json records the root and
+    version (`ICESat2_source`).
+  * **Footprint.**  By default (`--footprint_res 1000`) the fit reads only the 1 km blocks that hold valid DEM
+    data, plus one block around them, within the DEM's box.  `--footprint_res 0` reads the whole box as
+    before.
+    * Strips fill a small part of their projected box: in 150 random 2021 strips per archive, valid pixels
+      cover a median 41% (ArcticDEM) and 29% (REMA) of it.
+    * The footprint goes to `read_ICESat2(footprint=...)`.  The tile reader then reads only the 10 km bins
+      that meet it, and the database only the level-12 cells that meet it (`read_box(cells=...)`).  Both
+      keep only the points inside it.
+    * The fits do not change: N differs by at most 9 points, and the planes agree to 0.4 mm.
+
+    | Strip | read, whole box | read, footprint |
+    |:--|--:|--:|
+    | Greenland, 18 x 16 km | 0.6 s | 0.5 s |
+    | Greenland, 32 x 105 km, 21% valid | 4.8 s | 2.8 s |
+    | Antarctica, 26 x 73 km | 4.6 s | 4.4 s |
+    | Antarctica, 103 x 73 km, 24% valid | 32.5 s | 10.9 s |
+    | the same strip from the HDF5 tiles (warm) | 62 s | 19 s |
+
+    The reads include `read_ICESat2`'s editing and blockmedian, which dominate: for the large Antarctic strip,
+    2.34 M values against 0.73 M.
+  * **DEM time.**  The fit used to take the DEM's time before `get_ATC_xform` fetched the strip's PGC metadata,
+    so a strip's first fit used the filename date and later fits used the acquisition time, up to a day
+    apart.  The metadata are now fetched first.
 * altimetryFit's `--max_mem` (15 GB by default) limits the address space.  Fits set the BLAS/OpenMP thread
   counts to `--THREADS` (1 by default), and arrow sizes its thread pool from them, so a read stays well
   inside the limit (3.3 GB for a 60 km whole-mission box).  A process with a thread per CPU (96 here) and

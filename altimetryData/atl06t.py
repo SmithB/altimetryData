@@ -35,7 +35,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from . import provenance, s2, timeref
+from . import s2, timeref
 
 PRODUCT = "ATL06T"
 STATS_PRODUCT = "ATL06S"
@@ -791,6 +791,49 @@ def covering(bbox, epsg, level, margin=10.0, step=1000.0):
     return np.array(sorted(c.id() for c in coverer.GetCovering(s2g.S2Polygon(loop))), dtype=np.uint64)
 
 
+def cells_for_points(x, y, epsg, level=max(STAT_LEVELS), neighbors=True):
+    """
+    sorted S2 cell ids at `level` of the cells holding projected points (x, y in EPSG `epsg`), with all their
+    neighbours if `neighbors`.  For points that sample an area at spacings smaller than the cells (level-12 cells
+    are about 2 km across), the cells and their neighbours include every cell that meets the area: a footprint
+    for read_box(cells=...).
+    """
+    import pyproj
+    x, y = np.ravel(np.asarray(x, dtype=np.float64)), np.ravel(np.asarray(y, dtype=np.float64))
+    if x.size == 0:
+        return np.zeros(0, dtype=np.uint64)
+    lon, lat = pyproj.Transformer.from_crs(epsg, 4326, always_xy=True).transform(x, y)
+    ids = np.unique(s2.cell_ids(lon, lat, level))
+    if not neighbors:
+        return ids
+    import s2geometry as s2g
+    nbr = [n.id() for c in ids.tolist() for n in s2g.S2CellId(c).GetAllNeighbors(level)]
+    return np.unique(np.r_[ids, np.array(nbr, dtype=np.uint64)])
+
+
+def _merged_ranges(cells):
+    """sorted, disjoint [lo, hi] leaf-id ranges covering S2 cells (of any levels)"""
+    lo, hi = s2.cell_range(np.unique(np.asarray(cells, dtype=np.uint64)))
+    order = np.argsort(lo, kind="stable")
+    lo, hi = lo[order], hi[order]
+    if lo.size == 0:
+        return lo, hi
+    hmax = np.maximum.accumulate(hi)
+    start = np.flatnonzero(np.r_[True, lo[1:] > hmax[:-1]])
+    return lo[start], np.maximum.reduceat(hi, start)
+
+
+def _overlaps(a, b, ranges):
+    """whether each interval [a, b] of leaf ids (uint64 arrays) meets any of the ranges (from _merged_ranges)"""
+    lo, hi = ranges
+    a, b = np.asarray(a, dtype=np.uint64), np.asarray(b, dtype=np.uint64)
+    k = np.searchsorted(hi, a)
+    out = np.zeros(a.shape, dtype=bool)
+    ok = k < lo.size
+    out[ok] = lo[k[ok]] <= b[ok]
+    return out
+
+
 def data_files(vdir, cells, years, info):
     """the data files of a version for level-7 cells and years: the year file, or the year's cycle files"""
     out = []
@@ -828,31 +871,37 @@ def _footer_row_groups(path, bbox, t_ns, ranges):
     return out
 
 
-def _stats_row_groups(path, bbox, t_ns, level=max(STAT_LEVELS)):
+def _stats_row_groups(path, bbox, t_ns, level=max(STAT_LEVELS), cell_ranges=None):
     sf = os.path.join(os.path.dirname(path), stats_name(path))
     pf = pq.ParquetFile(sf)
     meta = json.loads(pf.metadata.metadata[b"altimetry_data"])
     use = max(v for v in meta["levels"] if v <= level)
     t = pf.read_row_group(meta["row_group_of_level"][str(use)],
-                          columns=["x_min", "x_max", "y_min", "y_max", "time_ns_min", "time_ns_max",
+                          columns=["cell_id", "x_min", "x_max", "y_min", "y_max", "time_ns_min", "time_ns_max",
                                    "row_group_start", "row_group_end"])
     keep = ((t["x_max"].to_numpy() >= bbox[0]) & (t["x_min"].to_numpy() <= bbox[2]) &
             (t["y_max"].to_numpy() >= bbox[1]) & (t["y_min"].to_numpy() <= bbox[3]))
     if t_ns is not None:
         keep &= (t["time_ns_max"].to_numpy() >= t_ns[0]) & (t["time_ns_min"].to_numpy() <= t_ns[1])
+    if cell_ranges is not None:
+        keep &= _overlaps(*s2.cell_range(t["cell_id"].to_numpy()), cell_ranges)
     rgs = set()
     for a, b in zip(t["row_group_start"].to_numpy()[keep], t["row_group_end"].to_numpy()[keep]):
         rgs.update(range(int(a), int(b) + 1))
     return sorted(rgs)
 
 
-def _read_chunk(path, rgs, bbox, t_ns, columns, cycles):
+def _read_chunk(path, rgs, bbox, t_ns, columns, cycles, cell_ranges=None):
     pf = pq.ParquetFile(path)
-    t = pf.read_row_groups(rgs, columns=["geometry", "time_ns", *[c for c in columns if c != "time_ns"]],
+    extra = ["cell_id"] if cell_ranges is not None and "cell_id" not in columns else []
+    t = pf.read_row_groups(rgs, columns=["geometry", "time_ns", *extra, *[c for c in columns if c != "time_ns"]],
                            use_threads=False)
     g = t.column("geometry").combine_chunks()
     x, y = g.field("x").to_numpy(), g.field("y").to_numpy()
     keep = (x >= bbox[0]) & (x <= bbox[2]) & (y >= bbox[1]) & (y <= bbox[3])
+    if cell_ranges is not None:
+        cid = t.column("cell_id").to_numpy()
+        keep &= _overlaps(cid, cid, cell_ranges)
     if t_ns is not None:
         tn = t.column("time_ns").to_numpy()
         keep &= (tn >= t_ns[0]) & (tn <= t_ns[1])
@@ -870,7 +919,7 @@ def box_from_bds(bds):
 
 
 def read_box(root, *, bbox=None, bds=None, time_range=None, columns=None, version="current", strategy="stats",
-             threads=4, exclude_incomplete=False, as_pointCollection=True, return_info=False, chunk=2):
+             threads=4, exclude_incomplete=False, as_pointCollection=True, return_info=False, chunk=2, cells=None):
     """
     every segment within a box (projected m: EPSG:3413 Arctic, EPSG:3031 Antarctic) and time range, as a
     pointCollection.data with x, y, and the columns (default: all but geometry); or a dict of numpy arrays.
@@ -880,6 +929,8 @@ def read_box(root, *, bbox=None, bds=None, time_range=None, columns=None, versio
     version name, or a pin name (resolved once, so a concurrent update does not change what is read).
     strategy: 'stats' takes row groups from the level-12 statistics, 'footer' from the footer statistics.
     exclude_incomplete drops cycles marked incomplete.
+    cells: S2 cell ids (any levels up to 18), for a footprint within the box (e.g. from cells_for_points): only the
+    files, row groups, and rows that meet these cells are read.
     """
     from concurrent.futures import ThreadPoolExecutor
     if (bbox is None) == (bds is None):
@@ -907,19 +958,27 @@ def read_box(root, *, bbox=None, bds=None, time_range=None, columns=None, versio
         cycles = [int(c) for c, v in info["cycles"].items() if v["complete"]]
         if "cycle_number" not in columns:
             columns.append("cycle_number")
-    files = data_files(vdir, covering(bbox, epsg, TILE_LEVEL), years, info)
+    cell_ranges = None if cells is None else _merged_ranges(cells)
+    tile_cells = covering(bbox, epsg, TILE_LEVEL)
+    if cell_ranges is not None:
+        tile_cells = tile_cells[_overlaps(*s2.cell_range(tile_cells), cell_ranges)]
+    files = data_files(vdir, tile_cells, years, info)
     ranges = None
     if strategy == "footer":
-        ids = covering(bbox, epsg, max(STAT_LEVELS))
-        lsb = np.uint64(s2.lsb_for_level(max(STAT_LEVELS)))
-        ranges = (ids - (lsb - np.uint64(1)), ids + (lsb - np.uint64(1)))
+        if cell_ranges is not None:
+            ranges = cell_ranges
+        else:
+            ids = covering(bbox, epsg, max(STAT_LEVELS))
+            lsb = np.uint64(s2.lsb_for_level(max(STAT_LEVELS)))
+            ranges = (ids - (lsb - np.uint64(1)), ids + (lsb - np.uint64(1)))
     elif strategy != "stats":
         raise ValueError(f"strategy must be 'stats' or 'footer', not {strategy!r}")
     with ThreadPoolExecutor(max(1, threads)) as pool:
         sel = list(pool.map(lambda f: _footer_row_groups(f, bbox, t_ns, ranges) if strategy == "footer"
-                            else _stats_row_groups(f, bbox, t_ns), files))
+                            else _stats_row_groups(f, bbox, t_ns, cell_ranges=cell_ranges), files))
         tasks = [(f, rgs[i:i + chunk]) for f, rgs in zip(files, sel) for i in range(0, len(rgs), chunk)]
-        res = list(pool.map(lambda job: _read_chunk(job[0], job[1], bbox, t_ns, columns, cycles), tasks))
+        res = list(pool.map(lambda job: _read_chunk(job[0], job[1], bbox, t_ns, columns, cycles, cell_ranges),
+                            tasks))
     if res:
         dd = {k: np.concatenate([r[0][k] for r in res]) for k in res[0][0]}
     else:

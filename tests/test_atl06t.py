@@ -7,7 +7,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from altimetryData import atl06t, s2, timeref
-from altimetryData.database import project, unproject
+from altimetryData.database import unproject
 
 h5py = pytest.importorskip("h5py")
 
@@ -163,6 +163,25 @@ def test_extract_build_read(tmp_path):
         assert d["x"].size == truth.sum()
         assert np.allclose(np.sort(d["h_li"]), np.sort(atl06t.quantize(src[11]["h_li"][ok][truth], 2 ** -10)
                                                        .astype(np.float32)))
+    # a footprint: the level-12 cells of the rows west of x = -205 km
+    full = atl06t.read_box(str(tmp_path), bbox=bbox, time_range=tr, columns=["h_li"], as_pointCollection=False,
+                           return_info=True)[1]
+    c12 = s2.cell_ids(*unproject(xs, ys, "Arctic", threads=1), 12)
+    cells = np.unique(c12[truth & (xs < -205000.0)])
+    in_cells = np.isin(c12, cells)
+    for strategy in ("stats", "footer"):
+        d, info = atl06t.read_box(str(tmp_path), bbox=bbox, time_range=tr, columns=["h_li", "cell_id"],
+                                  strategy=strategy, cells=cells, as_pointCollection=False, return_info=True)
+        assert d["x"].size == (truth & in_cells).sum() > 0
+        assert np.all(np.isin(s2.parent(d["cell_id"], 12), cells))
+        assert info["rows_decoded"] <= full["rows_decoded"]
+    # cells of other levels: their level-10 parents give a superset
+    d = atl06t.read_box(str(tmp_path), bbox=bbox, time_range=tr, columns=["h_li"], cells=s2.parent(cells, 10),
+                        as_pointCollection=False)
+    assert d["x"].size == (truth & np.isin(s2.parent(c12, 10), s2.parent(cells, 10))).sum()
+    # no cells: nothing
+    d = atl06t.read_box(str(tmp_path), bbox=bbox, columns=["h_li"], cells=[], as_pointCollection=False)
+    assert d["x"].size == 0
 
 
 def test_year_file_from_previous_version(tmp_path):
@@ -231,3 +250,16 @@ def test_covering_matches_points():
         x, y = rng.uniform(bbox[0], bbox[2], 20000), rng.uniform(bbox[1], bbox[3], 20000)
         ids = s2.cell_ids(*unproject(x, y, region, threads=1), 12)
         assert set(ids.tolist()) <= cov
+
+
+def test_cells_for_points_cover_an_area():
+    """cells_for_points on points every 500 m over a box includes every level-12 cell that meets the box"""
+    pytest.importorskip("s2geometry")
+    for epsg, center in ((3413, (-170000.0, -2280000.0)), (3031, (0.0, -1000000.0))):
+        bbox = (center[0] - 10e3, center[1] - 7e3, center[0] + 10e3, center[1] + 7e3)
+        x, y = np.meshgrid(np.arange(bbox[0], bbox[2] + 1, 500.0), np.arange(bbox[1], bbox[3] + 1, 500.0))
+        cells = atl06t.cells_for_points(x, y, epsg)
+        assert set(atl06t.covering(bbox, epsg, 12, margin=0.0).tolist()) <= set(cells.tolist())
+        assert np.all(np.diff(cells.astype(np.float64)) > 0)
+        assert set(atl06t.cells_for_points(x, y, epsg, neighbors=False).tolist()) < set(cells.tolist())
+    assert atl06t.cells_for_points([], [], 3413).size == 0

@@ -124,5 +124,11 @@ level-7 cells (s2geometry's region coverer), opens the year or cycle files of th
 picks row groups from the level-12 statistics (or, with `strategy='footer'`, from the footer statistics), and
 reads them in parallel.
 
+`cells=` limits a read to a footprint within the box, given as S2 cell ids of any levels up to 18: only the
+files, row groups (by the statistics' level-12 cells, or by `cell_id` in the footer), and rows (by `cell_id`)
+that meet the cells are read.  `atl06t.cells_for_points(x, y, epsg)` gives the level-12 cells holding a set of
+projected points, with their neighbours: for points spaced less than a cell (about 2 km) apart over an area,
+a superset of the cells that meet the area.
+
 Without this package: list the files from the names, filter row groups on the footer statistics of
 `geometry.x/y` and `time_ns`, and filter rows on the same columns (e.g. duckdb, or pyarrow's dataset filters).
