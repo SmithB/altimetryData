@@ -1,6 +1,6 @@
 # ICESat-2 ATL06 GeoParquet database: design and update strategy
 
-Draft 3, 2026-12-16: implemented in `altimetryData/atl06t.py` and `scripts/build_ATL06T.py`; the file format is
+Draft 4, 2026-12-17: implemented in `altimetryData/atl06t.py` and `scripts/build_ATL06T.py`; the file format is
 in `docs/atl06t_format.md`.  This turns the ATL06 pointCollection tiles
 (`/Volumes/ice1/ben/ATL06/tiles/{Arctic,Antarctic}/007/cycle_NN/E*_N*.h5`) into a GeoParquet database.  The file
 layout is SlideRule's proposed S2 tile format (`sliderule/targets/atl06t/README.md`), with projected x and y in
@@ -266,7 +266,156 @@ cycle 22) and 212,399 from versions 2 and 3.  Row counts per cycle matched the t
 * **Closing a year** rebuilds the year from its cycle files (parquet, fast to read) and adds the year's size
   (about 100 + 280 GB) until older versions are deleted.
 
-## Update procedure
+## How to update the database
+
+An update turns a delivery of ATL06 tiles into a new version of each region's database.  One command does it:
+`scripts/build_ATL06T.py`, which also made the first build.  The next section says what the command does
+inside.
+
+### Before an update
+
+* **A delivery** is new or reprocessed `cycle_NN` directories in the release's tile tree
+  (`/Volumes/ice1/ben/ATL06/tiles/{Arctic,Antarctic}/007`).  Start once every cycle of the delivery has been
+  tiled.
+  * The script refuses to start while the tiles of a cycle it would build changed in the last hour.
+    `--quiet_minutes` changes the hour, and `--force` skips the check.
+* **Re-tiling a cycle**: clear its directory first.  Tiling into a directory that still holds tiles appends
+  rows, and the checks then refuse the version (duplicate segments).
+* **Every cycle of the current version must still have tiles.**  The script stops if a cycle has gone.
+* **Code.**  altimetryData at a commit that is pushed, run from the repository root in the `devel` environment
+  (numpy, pyarrow, pyproj, h5py, s2geometry).  The script refuses uncommitted or unpushed code; `--allow_dirty`
+  is for tests only, and the files then record `dirty: true`.
+* **Space** (`df -h /Volumes/ice1`).
+  * A typical delivery adds about 0.2 TB of new files for both regions.
+  * The update that closes a year rewrites that year (2025: about 2.5 G rows in the Arctic and 6.7 G in the
+    Antarctic, roughly 0.4 TB).
+  * The space comes back when the cleanup deletes versions older than the last three.
+* **New release** (e.g. 008): a new tree, `/Volumes/ice1/ben/ATL06T/008/{region}`, built from scratch with the
+  same command.  With no `current`, the script builds every cycle: 12-15 h per region here (see [The full
+  build](#the-full-build-2026-12-16)).
+
+### Updating on this machine
+
+```bash
+source ~/miniforge3/etc/profile.d/conda.sh && conda activate devel
+cd ~/git_repos/altimetryData
+R=Arctic                    # then Antarctic
+ARGS="--region $R --tiles /Volumes/ice1/ben/ATL06/tiles/$R/007 --root /Volumes/ice1/ben/ATL06T/007/$R
+      --work /Volumes/ice1/ben/ATL06T/work/007/$R"
+
+# 1. plan only (about 10 s; writes nothing)
+python scripts/build_ATL06T.py $ARGS --dry_run
+
+# 2. build, check, and publish
+nohup nice -n 10 python scripts/build_ATL06T.py $ARGS --workers 24 --mem_gb 50 \
+    >> /Volumes/ice1/ben/ATL06T/logs/build_${R}_$(date +%F).log 2>&1 < /dev/null &
+```
+
+1. **Read the plan.**  The dry run prints one line, e.g. `Arctic: cycles 1-30, base version v2026-12-16; to
+   build: cycles [29, 30]; completeness changed: []; closed years [2018, ..., 2024]; incomplete cycles [30]`.
+   * `to build` should list only the delivered cycles.  If it lists every cycle, the tiles' fingerprints do not
+     match the ones recorded (see [Updating from discover](#updating-from-discover)): stop, because a full
+     rebuild takes about 1,000 worker-hours.
+   * Today it reports nothing to build for either region.
+2. **Build.**
+   * The full build used 24 workers and 50 GB for the Arctic, and 48 workers and 110 GB for the Antarctic.
+     `--mem_gb` is a budget for the running tasks; each tile read reserves about 7 times the tile's size.
+   * Estimated from the full build's rate (16-17 worker-hours per G rows), a delivery of two cycles (about
+     1.2 G rows Arctic, 2.7 G Antarctic) takes about an hour per region with those workers.  An update that
+     closes a year takes longer.
+   * The log reports progress every 5 minutes.
+3. **Done.**  The log ends with `version v...: N rows, ... data files` and `current -> v...`, and with
+   `deleted versions [...]` when the cleanup removed any.
+   * The new version's `version.json` lists every cycle with its rows, completeness, tile fingerprint, and the
+     version that built it (`built_in`), plus the code commit and the base version.
+   * `{work}/logs/` keeps the per-tile and per-file records.
+
+**If something goes wrong:**
+
+* **Interrupted** (crash, reboot, killed): rerun the same command.  It resumes from `{work}/run.json`, skipping
+  the tiles already read and the files already written.
+* **The inputs changed before the resumed run** (other tiles, another base version): the script refuses, and
+  says what to remove to start again: `partitions/`, `status/`, `built/`, and `run.json` in the work directory,
+  and the unpublished version directory.  Deleting that directory removes only its links to the base
+  version's files, and the files it wrote.
+* **A check failed**: the version is not published, `current` is unchanged, and
+  `{work}/problems_{version}.json` lists the problems.  Fix the tiles, remove the work files and the
+  unpublished version as above, and rerun.
+
+**Options:**
+
+* `--no_publish`: build and check, but leave `current` alone.  After looking at the version, publish it with
+  `python -c "from altimetryData import atl06t; atl06t.publish('/Volumes/ice1/ben/ATL06T/007/Arctic', 'v2027-02-10')"`.
+* `--cycles 20,21`: rebuild these cycles even though their tiles did not change (e.g. after a code fix).
+* `--complete_through N`: mark cycles up to N complete.  Otherwise the newest cycle stays incomplete until a
+  later cycle has tiles (use this, e.g., for the last cycle of a release).
+  * A cycle marked complete stays complete.
+  * A year closes once every cycle that overlaps it is complete, and stays closed.
+* `--keep_versions K`: keep the K newest versions (3 by default; 0 keeps all).  Pinned versions and `current`
+  are always kept.
+
+### Readers, pins, and rolling back
+
+* **Reads during an update are safe.**  Readers resolve `current` once and read inside that version's
+  directory, and an update never modifies a file in place.  altimetryFit's `fit_altimetry` pins the version
+  when it parses its arguments.
+* **Pins.**  The cleanup after an update deletes versions older than the last three.  A production run that
+  must keep reading one version for longer, or that must be reproducible later, pins it:
+  `atl06t.pin(root, 'GL_fit_2027', 'current')` writes `pins/GL_fit_2027`.  Reading with
+  `version='GL_fit_2027'` (or `"version": "GL_fit_2027"` in the geoIndex json) then reads that version.
+  Delete the pin file when the run is done.
+* **Rolling back**: `atl06t.publish(root, 'v2026-12-16')` points `current` back at a version still kept.  The
+  next update then builds from that version.
+* **Cleaning up by hand**: `atl06t.cleanup(root, keep=3, dry_run=True)` lists what would be deleted.
+
+### Updating from discover
+
+Later deliveries are to be built on discover and copied to ice1.  Below, `discover:` stands for however files
+move between discover and ice1's host, and `$DB` for the database's directory on discover.
+
+1. **Once: copy the current version to discover**, keeping mtimes, and make its `current` link:
+   ```bash
+   rsync -a /Volumes/ice1/ben/ATL06T/007/Arctic/v2026-12-16 discover:$DB/007/Arctic/
+   ssh discover "ln -s v2026-12-16 $DB/007/Arctic/current"
+   ```
+   * That is 0.86 TB for the Arctic and 1.8 TB for the Antarctic.
+   * Only the version that `current` points to is needed.  From then on, discover's copy is the one that
+     updates build from.
+2. **The tiles on discover must have the fingerprints recorded in `version.json`**: the same tile names,
+   sizes, and mtimes (to the nanosecond) as the tiles the version was built from.
+   * The tiles on ice1 are copies, so this holds only if the copy kept mtimes exactly.
+   * The dry run shows it: `to build` should list only the delivered cycles.  If it lists every cycle, do not
+     run the build; see Still open, item 2.
+   * The tile directory must be named `007`, or pass `--release 007`.
+3. **Build on discover** with the same command, with `--root` and `--work` on discover, on one node per region.
+   Set `--workers` to the node's cores and `--mem_gb` to its memory less a margin.
+4. **Copy the new version to ice1**, so that unchanged files become hard links to ice1's copy of the base
+   version:
+   ```bash
+   # on ice1's host; --link-dest is relative to the destination directory
+   rsync -a --link-dest=../v2026-12-16 discover:$DB/007/Arctic/v2027-02-10/ \
+       /Volumes/ice1/ben/ATL06T/007/Arctic/v2027-02-10/
+   ```
+   * Only the new files cross the network.  Unchanged files match the base version's in size and mtime and
+     are linked.  This was tested with rsync 3.2.8 on a small mock version: the linked files kept their
+     nanosecond mtimes, and a second pass sent nothing.
+   * `--link-dest` must name the version's `base_version` (in its `version.json`).  That must also be ice1's
+     `current`, or the copies have diverged.
+5. **Check the copy on ice1** (about a minute for the Arctic): every data file has its statistics file, no
+   year has both kinds of file, and the rows of every cycle and the years agree with `version.json`.
+   ```python
+   import sys; sys.path.insert(0, 'scripts')          # from the altimetryData repository root
+   from altimetryData import atl06t
+   from build_ATL06T import census
+   root, v = '/Volumes/ice1/ben/ATL06T/007/Arctic', 'v2027-02-10'
+   info, cen = atl06t.read_version(root, v), census(atl06t.resolve(root, v))
+   assert not cen['problems'], cen['problems'][:5]
+   assert all(cen['rows'].get(int(c), 0) == x['rows'] for c, x in info['cycles'].items())
+   assert {str(y): k for y, k in cen['years'].items()} == info['years']
+   ```
+6. **Publish and clean up on ice1**: `atl06t.publish(root, v)`, then `atl06t.cleanup(root, keep=3)`.
+
+## What an update does
 
 One command per region builds the first version and every update (`scripts/build_ATL06T.py --region Arctic
 --tiles .../Arctic/007 --root ... --work ...`):
@@ -404,9 +553,18 @@ In a fit's geoIndex json, replace the `"ICESat2"` entry with
    * ice1 is 95% full (11 TB free) with the database in place (2.67 TB).
    * Each retained delivery adds about 0.2 TB, plus the churn when a year closes.
    * Retiring the release-007 HDF5 tiles after validation frees 7.2 TB.
-2. **Building on discover.**  The update script runs anywhere with the tiles, a copy of the current version,
-   and committed code.  Fingerprints are of tile names, sizes, and mtimes, so the first delivery built from a
-   different copy of the tiles has to name its changed cycles with `--cycles`.
+2. **Building on discover** ([Updating from discover](#updating-from-discover)).  The update script runs
+   anywhere with the tiles, a copy of the current version, and committed code.
+   * A cycle's fingerprint is the names, sizes, and nanosecond mtimes of its tiles.  If discover's tiles and
+     the copy the database was built from differ in mtime, every cycle looks changed, and the first update
+     there would rebuild the whole database.
+   * `--cycles` cannot prevent this: it only adds cycles to rebuild.
+   * The fix is still to be written: an option that records a tile tree's fingerprints for the unchanged
+     cycles, after checking that the tile names and sizes match the recorded ones.  Or the fingerprint could
+     drop mtimes.
+3. **Not yet tried**: an update with real new tiles, and the copy back from discover.  The update path was
+   tested on the 9-tile test build ([Updates through version directories](#updates-through-version-directories));
+   the rsync step only on a mock version.
 
 ## Code
 

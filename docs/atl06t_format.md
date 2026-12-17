@@ -31,7 +31,8 @@ One tree per ATL06 release and region (Arctic: EPSG:3413; Antarctic: EPSG:3031):
   the files of the current one, rewrites only the files that change (replacing the link in the new version),
   checks it, and then switches `current`.  Readers resolve `current` once; production runs record or pin the
   version they read (`atl06t.pin`).  The last three versions and pinned versions are kept.  Copies need
-  `rsync -H`, and every version must stay on one filesystem.
+  `rsync -H`, and every version must stay on one filesystem.  How to run an update, here or on discover, is in
+  `docs/icesat2_database_strategy.md` ("How to update the database").
 
 ## Data files
 

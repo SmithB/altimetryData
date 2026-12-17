@@ -9,6 +9,28 @@ sliderule's atl06t product.  The geometry is a GeoParquet native point in EPSG:3
 (Antarctica), and positions are stored only once (no latitude/longitude columns).  The full specification is in [docs/database_format.md](docs/database_format.md).
 The database lives at `/Volumes/ice1/ben/oib_database/parquet`.
 
+## ICESat-2 ATL06 (ATL06T)
+
+ICESat-2 ATL06 land-ice segments are in a separate database, ATL06T.
+* **Format and source.**  It is in sliderule's S2 tile format, built from the pointCollection ATL06 tiles.
+* **Location.**  `/Volumes/ice1/ben/ATL06T/007/{Arctic,Antarctic}`: 18.4 G and 40.3 G segments, release 007,
+  through cycles 29 and 30.
+* **Reading.**  `atl06t.read_box(root, bbox=..., time_range=..., cells=...)` reads a box.  altimetryFit
+  reads it through an `"ICESat2_ATL06T"` geoIndex entry, or `fit_DEM_bias --ATL06T`.
+* **Updating.**  Each delivery of tiles becomes a new version, made by the same script that made the first
+  build:
+
+```bash
+R=Arctic; python scripts/build_ATL06T.py --region $R --tiles /Volumes/ice1/ben/ATL06/tiles/$R/007 \
+    --root /Volumes/ice1/ben/ATL06T/007/$R --work /Volumes/ice1/ben/ATL06T/work/007/$R --dry_run   # then without --dry_run
+```
+
+* **Docs.**
+  * The format is in [docs/atl06t_format.md](docs/atl06t_format.md).
+  * [docs/icesat2_database_strategy.md](docs/icesat2_database_strategy.md) covers the design, the full build,
+    and how to update the database ("How to update the database": checks, options, recovery, pins, and
+    building on discover).
+
 ## Pipeline
 
 ```bash
