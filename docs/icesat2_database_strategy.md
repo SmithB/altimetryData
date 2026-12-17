@@ -124,6 +124,75 @@ See [Measured on a test build](#measured-on-a-test-build).
 * **Uses.**  Coverage, counts, and time spans at 0.5-80 km scales without reading the data.  They also give a
   second way to choose row groups for a box (below).
 
+## The full build (2026-12-16)
+
+Release 007, built on this machine from `/Volumes/ice1/ben/ATL06/tiles/{region}/007` by
+`scripts/build_ATL06T.py` at commit 5f46cb0, into `/Volumes/ice1/ben/ATL06T/007/{region}/v2026-12-16`.
+`current` points to it in both regions.
+
+| | Arctic | Antarctic |
+|:--|--:|--:|
+| cycles (incomplete) | 1-29 (29) | 1-30 (30) |
+| closed years | 2018-2024 | 2018-2024 |
+| cycle files | 2025 (cycles 26-29) | 2025 (26-30), 2026 (30) |
+| rows | 18,400,406,381 | 40,265,222,642 |
+| data files | 46,731 | 39,115 |
+| data | 831 GB | 1,795 GB |
+| statistics | 25.5 GB | 22.4 GB |
+| HDF5 tiles | 2.68 TB (146 B/row) | 4.51 TB (112 B/row) |
+| build | 12.2 h, 24 workers | 14.4 h, 48 workers |
+
+* **Checks.**
+  * Every cycle's rows equal its tiles' rows.
+  * No tile row had NaN `h_li`, so the filter removed nothing.
+  * The build found no duplicate segments, and no rows outside their year, cell, or cycle dates.
+* **Bytes per row** (data):
+  * Arctic: 45.4 in year files (144 k rows, 6.6 MB per row group), 43.4 in cycle files (36 k rows, 1.6 MB).
+  * Antarctic: 45.1 in year files (159 k rows, 7.2 MB per row group), 42.1 in cycle files (40 k rows,
+    1.7 MB).
+* **File sizes.**
+  * Arctic: median 11.5 MB, largest 142 MB.
+  * Antarctic: median 20 MB, 99th percentile 361 MB, largest 1.2 GB (the year files around the pole hole).
+* **Build cost.**
+  * 57 (Arctic) and 62 (Antarctic) worker-µs per row, with both builds running together: 72 workers on 48
+    cores, and ice1 serving both.
+  * Reading the tiles was the larger part: they were not cached.
+  * Extraction stalled on transparent-huge-page compaction until the workers disabled THP
+    (`atl06t.disable_huge_pages`).
+
+### Box reads from ice1
+
+The reads went through altimetryFit's reader (`read_ICESat2.read_ATL06T`).
+* **Fields:** the 22 fields `read_ICESat2` uses, plus x and y, all returned as float64.
+* **Threads:** arrow ran on one thread (`OMP_NUM_THREADS=1`), as in a fit.
+* **Caching:** every data and statistics file of the box's level-7 cells was evicted from the page cache
+  (`posix_fadvise`) before the cold read.
+* **Load:** the machine was nearly idle.
+
+| Box | rows | cold | warm |
+|:--|--:|--:|--:|
+| Greenland, 18 km, 2021.0-2023.0 | 51-186 k | 0.24-0.31 s | 0.10-0.14 s |
+| Greenland, 18 km, whole mission | 0.20-0.68 M | 0.54-0.69 s | 0.31-0.40 s |
+| Greenland, 60 km, whole mission | 2.4-8.0 M | 1.6-3.4 s | 1.1-2.5 s |
+| Antarctica, 18 km, 2021.0-2023.0 | 80-273 k | 0.27-0.35 s | 0.12-0.23 s |
+| Antarctica, 18 km, whole mission | 0.34-1.02 M | 0.69-0.88 s | 0.42-0.44 s |
+| Antarctica, 60 km, whole mission | 3.8-11.4 M | 1.5-9.8 s | 1.3-14 s |
+| Pole hole (87.9 S), 18 km, 2021.0-2023.0 | 5.2 M | 2.8 s | 1.6 s |
+| Pole hole, 18 km, whole mission | 18.8 M | 18 s | 11 s |
+| Pole hole, 60 km, whole mission | 130 M | 76 s | 50 s |
+
+* **Sites.**
+  * Greenland: Jakobshavn, Summit, Helheim, and 79N.
+  * Antarctica: Pine Island, Dome C, and Recovery (the pole hole is listed on its own).
+* **Read time** is about proportional to the rows returned: roughly 0.3-1.2 µs per row, plus 0.1-0.3 s per box.
+* **Pole hole.**
+  * A 60 km whole-mission box returns 130 M rows (about 25 GB as float64).
+  * It does not fit altimetryFit's default `--max_mem` of 15 GB.
+  * Fits there need a shorter time range or smaller boxes.
+* **Under load.**  The same reads, taken while the Antarctic build was running, took up to 30 s for an 18 km box
+  and 94 s for a 60 km box, even warm.  A few minutes later they took 0.3 and 4 s.  The likely cause is
+  huge-page compaction stalls in the reading process, not the disk.
+
 ## Measured on a test build
 
 `scripts/build_ATL06T.py` built the 9 tiles around Jakobshavn (300 x 300 km, x -350 to -50 km, y -2450 to
@@ -143,8 +212,8 @@ its `cell_id` held level-30 (leaf) ids, and it did not round `x_atc`.
 * **Where the bytes go** (B/row): `time_ns` 4.5, `delta_time` 4.0, `geometry.y` 2.6, `geometry.x` 2.4, `x_atc`
   2.1, `dh_fit_dx` 2.1, `y_atc` 2.1, `h_mean` 2.0, `h_li` 2.0, `ref_azimuth` 1.9.  `cell_id` is under 1.6.
   * The unrounded time columns cost about 8.5 B/row together.
-* **Whole database:** Arctic 15.5 G rows x 47 B = 0.73 TB; Antarctic 44 G rows = 2.1 TB if its bytes per row
-  are similar (the full build will tell).  That is about 2.8 TB, against 6.6 TB of HDF5.
+* **Whole database** (projected from this test): 2.8 TB, against 6.6 TB of HDF5.  The full build came to 2.67
+  TB, against 7.2 TB of HDF5 (above).
 * **Growth:** about 100 GB a year in the Arctic and 280 GB in the Antarctic.
 
 ### Box reads
@@ -166,8 +235,7 @@ direct scan of the source rows, with both ways of choosing row groups.
   against an exact level-12 S2 covering of the box) choose the same row groups, give or take one.  Readers
   that ignore the statistics files (duckdb, GDAL, pyarrow filters) lose nothing measurable.
 * **HDF5 timings.**  Earlier the same day, under load, the HDF5 reads took 30-144 s cold.
-* **Cold reads from ice1** will be slower than these cold reads from local NVMe; the full build will be
-  measured there.
+* **Cold reads from ice1:** see the full build (above).
 
 ### Updates through version directories
 
@@ -190,8 +258,9 @@ cycle 22) and 212,399 from versions 2 and 3.  Row counts per cycle matched the t
   before, so some were in the page cache.
 * **Reading a tile** reads about 5,400 small gzip datasets at about 0.24 ms each: about 140 k rows/s per process
   when cached on a quiet machine (50-65 k under heavy load).
-* **Initial build:** about 60 G rows, so roughly 400 core-hours at the test's rate: about 5 h on 80 workers,
-  if ice1 keeps up with reading 6.6 TB.
+* **Initial build** (projected): about 60 G rows, so roughly 400 core-hours at the test's rate: about 5 h on 80
+  workers, if ice1 keeps up with reading 6.6 TB.  The full build took about 1,000 worker-hours (above),
+  because the uncached tiles were slower to read and the workers shared the cores.
 * **A typical delivery** rebuilds two cycles per region (about 4 G rows): about 27 core-hours, and adds about
   200 GB of new files to the new version.
 * **Closing a year** rebuilds the year from its cycle files (parquet, fast to read) and adds the year's size
@@ -261,21 +330,51 @@ One command per region builds the first version and every update (`scripts/build
    the rows inside the box and time range, and return a `pointCollection.data`.
    * `exclude_incomplete=True` drops cycles marked incomplete.
 
-**altimetryFit (not done yet).**  `read_ICESat2` gets an archive entry in the geoIndex json, e.g.
-`"ICESat2_ATL06T": {"root": "/Volumes/ice1/ben/ATL06T/007/Arctic"}`.  Everything after the read (time, track
-reconstruction, editing, blockmedian) is unchanged.  Queue-making scripts should resolve and pin the version,
-and fits should record the version they read.
+### altimetryFit
+
+`read_ICESat2` reads from a database instead of the ATL06 tiles (altimetryFit `read_ICESat2.read_ATL06T`).
+In a fit's geoIndex json, replace the `"ICESat2"` entry with
+
+```json
+"ICESat2_ATL06T": {"root": "/Volumes/ice1/ben/ATL06T/007/Arctic"}
+```
+
+* Optional keys are `"version"` (`"current"` by default, a version, or a pin name) and `"exclude_incomplete"`
+  (false by default).  A bare root path also works, and so does an ATL06T root among the `gI_files` (as for
+  `DEM_block_stats --IS2_GI_files`).  Tiles and a database in one read are refused, because they hold the
+  same segments.
+* `fit_altimetry` resolves `current` once, when it parses its arguments, and writes the version into the
+  geoIndex dict.  Every read of the run then uses that one version, and the fit records it in
+  `/meta/input_args`.  Each read also prints the root, version, and row count.  A queue that should read
+  one version throughout, even if an update is published while it runs, should name that version or a pin.
+* The reader asks for the tile reader's fields, less latitude and longitude, and returns them as float64.
+  Integer fill values become NaN, as in the tiles.  Everything after the read (time, track
+  reconstruction, editing, blockmedian, `sigma_corr`) is unchanged.
+* **Check against the tiles** (40 km box near Jakobshavn, x = -180 km, y = -2280 km, 2018–2026.5, 100 m
+  blockmedian, on the 9-tile test build):
+  * Both sources give 1,085 tracks and 240,755 values.
+  * 240,342 values match on (cycle, rgt, beam pair, beam, delta_time), with x, y, and z within the rounding
+    step (0.0005 m) and the same time.
+  * The other 413 on each side are the blockmedian picking the neighbouring pair of segments (one segment, or
+    2.8 ms, apart; z within 1 mm), because rounding h_li breaks some ties the other way.  The tracks
+    involved have a slightly different median slope, so their `sigma_corr` differs by up to 0.005.
+  * With the blockmedian off, nothing differs beyond the rounding.
+  * `read_ICESat2` took 251 s from the tiles and 68 s from the database (one thread, while the full build
+    loaded the machine).  Most of the 68 s is the processing after the read.
+* altimetryFit's `--max_mem` (15 GB by default) limits the address space.  Fits set the BLAS/OpenMP thread
+  counts to `--THREADS` (1 by default), and arrow sizes its thread pool from them, so a read stays well
+  inside the limit (3.3 GB for a 60 km whole-mission box).  A process with a thread per CPU (96 here) and
+  the same limit cannot start arrow's threads and aborts.
 
 ## Still open
 
-1. **Antarctic bytes per row** are not yet measured.  Its rows are denser, especially near the pole hole.
-2. **Space.**  ice1 is 95% full (11 TB free).  The database needs about 2.8 TB, plus the build's partitions
-   (about two years of rows at a time, under 1 TB), plus about 0.2 TB per retained delivery and the
-   year-closing churn.  Retiring the HDF5 tiles after validation frees 6.6 TB.
-3. **Building on discover.**  The update script runs anywhere with the tiles, a copy of the current version,
+1. **Space.**
+   * ice1 is 95% full (11 TB free) with the database in place (2.67 TB).
+   * Each retained delivery adds about 0.2 TB, plus the churn when a year closes.
+   * Retiring the release-007 HDF5 tiles after validation frees 7.2 TB.
+2. **Building on discover.**  The update script runs anywhere with the tiles, a copy of the current version,
    and committed code.  Fingerprints are of tile names, sizes, and mtimes, so the first delivery built from a
    different copy of the tiles has to name its changed cycles with `--cycles`.
-4. **altimetryFit integration** (above).
 
 ## Code
 
