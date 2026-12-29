@@ -5,8 +5,8 @@ Build or update an ATL06T database (altimetryData.atl06t; docs/atl06t_format.md)
     python scripts/build_ATL06T.py --region Arctic --tiles /Volumes/ice1/ben/ATL06/tiles/Arctic/007 \\
         --root /Volumes/ice1/ben/ATL06T/007/Arctic --work /Volumes/ice1/ben/ATL06T/work/007/Arctic
 
-The first run builds every cycle.  A later run finds the cycles whose tiles changed (name, size, or mtime of any
-tile) or that --cycles names, and builds a new version that starts as hard links to the current one:
+The first run builds every cycle.  A later run finds the cycles whose tiles changed (name, size, or mtime to the
+minute of any tile) or that --cycles names, and builds a new version that starts as hard links to the current one:
 
   1. each changed cycle's tiles are read into partitions (one file per tile, UTC year, and level-7 cell), dropping
      rows whose h_li is NaN;
@@ -18,6 +18,11 @@ tile) or that --cycles names, and builds a new version that starts as hard links
 
 A cycle is complete when a later cycle has tiles, when it is <= --complete_through, or when the previous version
 marked it complete.  The run is resumable: rerun the same command after an interruption.
+
+--accept_current takes the current version as built from these tiles for every cycle whose tile names and sizes
+match the ones it recorded, whatever their mtimes (e.g. tiles copied without their mtimes): those cycles are not
+rebuilt, and the new version records their fingerprints.  With nothing else to build, the new version is the
+current one's files (hard links) with a new version.json.
 """
 
 import argparse
@@ -92,10 +97,32 @@ def plan(args):
     gone = sorted(int(c) for c in (base_info or {}).get("cycles", {}) if int(c) not in cycles)
     if gone:
         sys.exit(f"cycles {gone} are in version {base} but have no tiles in {args.tiles}")
-    dirty = [c for c in cycles if base_info is None or c in forced
-             or base_info["cycles"].get(str(c), {}).get("fingerprint") != fps[c]["sha1"]]
+    # compare in the scheme the base version recorded its fingerprints in
+    recorded = (base_info or {}).get("cycles", {})
+    scheme = (base_info or {}).get("fingerprint_scheme", atl06t.LEGACY_FINGERPRINT_SCHEME)
+    if base_info is not None and scheme not in atl06t._FINGERPRINT_LINES:
+        sys.exit(f"version {base} has fingerprints in an unknown scheme ({scheme!r}); update the code")
+    changed = [c for c in cycles if str(c) in recorded
+               and recorded[str(c)].get("fingerprint") != fps[c]["by_scheme"][scheme]]
+    # --accept_current: a changed cycle whose tile names and sizes are the recorded ones (or, for versions that did
+    # not record them, whose tile count and bytes are) is taken as built from these tiles
+    accepted, refused = [], []
+    if args.accept_current:
+        if base_info is None:
+            sys.exit(f"--accept_current: {args.root} has no current version")
+        for c in changed:
+            if c in forced:
+                continue                    # rebuilt anyway
+            r = recorded[str(c)]
+            if "fingerprint_names_sizes" in r:
+                same = r["fingerprint_names_sizes"] == fps[c]["by_scheme"][atl06t.NAMES_SIZES_SCHEME]
+            else:
+                same = (r.get("tiles"), r.get("tile_bytes")) == (fps[c]["tiles"], fps[c]["bytes"])
+            (accepted if same else refused).append(c)
+    dirty = [c for c in cycles if base_info is None or c in forced or str(c) not in recorded
+             or (c in changed and c not in accepted)]
     now = time.time_ns()
-    busy = [c for c in dirty if now - fps[c]["newest_mtime_ns"] < args.quiet_minutes * 60e9]
+    busy = [c for c in dirty + accepted if now - fps[c]["newest_mtime_ns"] < args.quiet_minutes * 60e9]
     if busy and not args.force:
         sys.exit(f"tiles of cycles {busy} changed in the last {args.quiet_minutes} minutes (a delivery still being "
                  "copied?); rerun later or pass --force")
@@ -125,7 +152,8 @@ def plan(args):
             base_year = (base_info or {}).get("years", {}).get(str(y))
             units.extend((y, c) for c in refresh if c in overl and isinstance(base_year, list) and c in base_year)
     return {"cycles": {c: cycles[c] for c in cycles}, "fingerprints": fps, "base": base, "base_info": base_info,
-            "dirty": dirty, "refresh": refresh, "complete": complete, "closed": closed, "units": units}
+            "dirty": dirty, "refresh": refresh, "complete": complete, "closed": closed, "units": units,
+            "accepted": accepted, "refused": refused}
 
 
 def base_index(root, base):
@@ -288,6 +316,9 @@ def main():
     p.add_argument("--mem_gb", type=float, default=100.0, help="memory budget for the running tasks")
     p.add_argument("--quiet_minutes", type=float, default=60.0)
     p.add_argument("--force", action="store_true", help="build even if tiles changed in the last quiet_minutes")
+    p.add_argument("--accept_current", action="store_true", help="take the current version as built from these "
+                   "tiles for every cycle whose tile names and sizes match the recorded ones, whatever the mtimes; "
+                   "those cycles are not rebuilt, and the new version records their fingerprints")
     p.add_argument("--no_publish", action="store_true", help="build and check the version, but leave current")
     p.add_argument("--keep_partitions", action="store_true")
     p.add_argument("--keep_versions", type=int, default=3, help="delete older versions (except pinned) after "
@@ -303,20 +334,23 @@ def main():
     log(f"{args.region}: cycles {min(P['cycles'])}-{max(P['cycles'])}, base version {P['base']}; to build: cycles "
         f"{P['dirty']}; completeness changed: {P['refresh']}; closed years {P['closed']}; incomplete cycles "
         f"{[c for c, v in P['complete'].items() if not v]}")
+    if args.accept_current:
+        log(f"accepted as built from these tiles: cycles {P['accepted']}; changed tile names or sizes (rebuilt): "
+            f"cycles {P['refused']}")
     log("units: " + ", ".join(f"{y}:{k}" for y, k in P["units"]))
-    if args.dry_run or not P["units"]:
+    if args.dry_run or not (P["units"] or P["accepted"]):
         return
     os.makedirs(args.root, exist_ok=True)
     os.makedirs(args.work, exist_ok=True)
     run_file = os.path.join(args.work, "run.json")
     key = {"base": P["base"], "dirty": P["dirty"], "fingerprints": {str(c): P["fingerprints"][c]["sha1"]
-                                                                     for c in P["dirty"]},
-           "units": [list(u) for u in P["units"]]}
+                                                                     for c in P["dirty"] + P["accepted"]},
+           "units": [list(u) for u in P["units"]], "accepted": P["accepted"]}
     run = None
     if os.path.exists(run_file):
         with open(run_file) as fh:
             run = json.load(fh)
-        if {k: run[k] for k in key} != json.loads(json.dumps(key)):
+        if {k: run.get(k) for k in key} != json.loads(json.dumps(key)):
             sys.exit(f"{run_file} is from a different run (base {run['base']}, cycles {run['dirty']}); remove the "
                      f"work directory's partitions, status, built, and run.json, and the unpublished version "
                      f"{run['version']}, to start again")
@@ -461,12 +495,18 @@ def main():
             tmax = max((s["time_ns_max"] for s in st if s["rows"]), default=None)
             ci = {"rows": expected, "rows_nan_h_li": sum(s["rows_nan_h_li"] for s in st),
                   "rows_tiles": sum(s["rows_tile"] for s in st), "tiles": fp["tiles"], "tile_bytes": fp["bytes"],
-                  "fingerprint": fp["sha1"], "built_in": version,
+                  "fingerprint": fp["sha1"], "fingerprint_names_sizes": fp["by_scheme"][atl06t.NAMES_SIZES_SCHEME],
+                  "built_in": version,
                   "time_min": str(np.datetime64(tmin, "ns"))[:19] if tmin is not None else None,
                   "time_max": str(np.datetime64(tmax, "ns"))[:19] if tmax is not None else None}
         else:
             ci = dict(base_cycles[str(c)])
             expected = ci["rows"]
+            # the same tiles (or, accepted, taken as the same): their fingerprints in this version's scheme
+            ci.update(fingerprint=fp["sha1"], fingerprint_names_sizes=fp["by_scheme"][atl06t.NAMES_SIZES_SCHEME])
+            if c in P["accepted"]:
+                ci["fingerprint_accepted_in"] = version
+                ci["tiles"], ci["tile_bytes"] = fp["tiles"], fp["bytes"]
         ci["complete"] = P["complete"][c]
         if cen["rows"].get(c, 0) != expected:
             problems.append(f"cycle {c}: {cen['rows'].get(c, 0):,} rows in the version, {expected:,} expected")
@@ -474,6 +514,7 @@ def main():
     _, epsg = atl06t.REGIONS[args.region]
     info = {"product": atl06t.PRODUCT, "format_version": atl06t.FORMAT_VERSION, "release": args.release,
             "region": args.region, "crs": f"EPSG:{epsg}", "version": version, "base_version": P["base"],
+            "fingerprint_scheme": atl06t.FINGERPRINT_SCHEME, "accepted_cycles": P["accepted"],
             "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "tiles": os.path.abspath(args.tiles), "code": code, "rows": int(sum(cen["rows"].values())),
             "files": {"data": cen["files"], "stats": cen["files"]},

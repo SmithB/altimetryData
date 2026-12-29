@@ -313,9 +313,9 @@ nohup nice -n 10 python scripts/build_ATL06T.py $ARGS --workers 24 --mem_gb 50 \
 
 1. **Read the plan.**  The dry run prints one line, e.g. `Arctic: cycles 1-30, base version v2026-12-16; to
    build: cycles [29, 30]; completeness changed: []; closed years [2018, ..., 2024]; incomplete cycles [30]`.
-   * `to build` should list only the delivered cycles.  If it lists every cycle, the tiles' fingerprints do not
-     match the ones recorded (see [Updating from discover](#updating-from-discover)): stop, because a full
-     rebuild takes about 1,000 worker-hours.
+   * `to build` should list only the delivered cycles.  If it lists cycles whose tiles were not delivered, their
+     tile mtimes differ from the recorded ones (e.g. tiles copied without their mtimes).  Do not build: a full
+     rebuild takes about 1,000 worker-hours.  See `--accept_current` below.
    * Today it reports nothing to build for either region.
 2. **Build.**
    * The full build used 24 workers and 50 GB for the Arctic, and 48 workers and 110 GB for the Antarctic.
@@ -347,6 +347,17 @@ nohup nice -n 10 python scripts/build_ATL06T.py $ARGS --workers 24 --mem_gb 50 \
 * `--no_publish`: build and check, but leave `current` alone.  After looking at the version, publish it with
   `python -c "from altimetryData import atl06t; atl06t.publish('/Volumes/ice1/ben/ATL06T/007/Arctic', 'v2027-02-10')"`.
 * `--cycles 20,21`: rebuild these cycles even though their tiles did not change (e.g. after a code fix).
+* `--accept_current`: take the current version as built from the tiles now on disk, for every cycle whose
+  tile names and sizes match the ones the version recorded, whatever their mtimes.
+  * The version built before this option existed (v2026-12-16) recorded only each cycle's tile count and total
+    bytes, so for it those are compared instead.
+  * Those cycles are not rebuilt.  The new version records their fingerprints (`fingerprint_accepted_in` in
+    `version.json`, and `accepted_cycles`).
+  * Cycles whose tile names or sizes differ are rebuilt in the same run, and the log lists them.
+  * With nothing else to build, the new version is the current one's files (hard links) with a new
+    `version.json`.
+  * Run it with `--dry_run` first.  It trusts that tiles of the same names and sizes hold the same data, so
+    use it only when the tiles' mtimes changed without their contents.
 * `--complete_through N`: mark cycles up to N complete.  Otherwise the newest cycle stays incomplete until a
   later cycle has tiles (use this, e.g., for the last cycle of a release).
   * A cycle marked complete stays complete.
@@ -381,11 +392,17 @@ move between discover and ice1's host, and `$DB` for the database's directory on
    * That is 0.86 TB for the Arctic and 1.8 TB for the Antarctic.
    * Only the version that `current` points to is needed.  From then on, discover's copy is the one that
      updates build from.
-2. **The tiles on discover must have the fingerprints recorded in `version.json`**: the same tile names,
-   sizes, and mtimes (to the nanosecond) as the tiles the version was built from.
-   * The tiles on ice1 are copies, so this holds only if the copy kept mtimes exactly.
-   * The dry run shows it: `to build` should list only the delivered cycles.  If it lists every cycle, do not
-     run the build; see Still open, item 2.
+2. **Check the tiles against the fingerprints in `version.json`**, which are the tile names, sizes, and
+   mtimes.
+   * The current versions (v2026-12-16) recorded mtimes to the nanosecond.  Versions built since record them
+     to the minute, so a copy that keeps mtimes to the second (`rsync -a`, `cp -p`) matches.
+   * The dry run shows it: `to build` should list only the delivered cycles.
+   * If it lists others, their mtimes differ.  Rerun the dry run with `--accept_current`, which should accept
+     every cycle that was not delivered, then build with `--accept_current`.
+     * The first update on discover will probably need this, because the tiles there and on ice1 are
+       different copies.
+     * The version it writes records fingerprints to the minute, and tile names and sizes, so later updates
+       will not need it.
    * The tile directory must be named `007`, or pass `--release 007`.
 3. **Build on discover** with the same command, with `--root` and `--work` on discover, on one node per region.
    Set `--workers` to the node's cores and `--mem_gb` to its memory less a margin.
@@ -420,9 +437,12 @@ move between discover and ice1's host, and `$DB` for the database's directory on
 One command per region builds the first version and every update (`scripts/build_ATL06T.py --region Arctic
 --tiles .../Arctic/007 --root ... --work ...`):
 
-1. **Scan.**  For each cycle directory, fingerprint the tiles: name, size, and mtime of every tile.  A cycle is
-   dirty if it is new, its fingerprint differs from the one recorded in the current version, or `--cycles`
-   names it.
+1. **Scan.**  For each cycle directory, fingerprint the tiles: the name, size, and mtime of every tile, with the
+   mtime floored to the minute.  A cycle is dirty if it is new, its fingerprint differs from the one recorded
+   in the current version, or `--cycles` names it.
+   * A version without `fingerprint_scheme` in its `version.json` recorded mtimes to the nanosecond, and is
+     compared that way.
+   * `--accept_current` instead takes a changed cycle as clean when its tile names and sizes match.
    * Refuse to start while a dirty cycle's tiles were modified in the last hour, which means a delivery is
      still being copied (`--force` overrides).
 2. **Make the new version.**  Create `v{date}` with a hard link to every file of `current`.  Files are never
@@ -553,18 +573,12 @@ In a fit's geoIndex json, replace the `"ICESat2"` entry with
    * ice1 is 95% full (11 TB free) with the database in place (2.67 TB).
    * Each retained delivery adds about 0.2 TB, plus the churn when a year closes.
    * Retiring the release-007 HDF5 tiles after validation frees 7.2 TB.
-2. **Building on discover** ([Updating from discover](#updating-from-discover)).  The update script runs
-   anywhere with the tiles, a copy of the current version, and committed code.
-   * A cycle's fingerprint is the names, sizes, and nanosecond mtimes of its tiles.  If discover's tiles and
-     the copy the database was built from differ in mtime, every cycle looks changed, and the first update
-     there would rebuild the whole database.
-   * `--cycles` cannot prevent this: it only adds cycles to rebuild.
-   * The fix is still to be written: an option that records a tile tree's fingerprints for the unchanged
-     cycles, after checking that the tile names and sizes match the recorded ones.  Or the fingerprint could
-     drop mtimes.
-3. **Not yet tried**: an update with real new tiles, and the copy back from discover.  The update path was
-   tested on the 9-tile test build ([Updates through version directories](#updates-through-version-directories));
-   the rsync step only on a mock version.
+2. **Not yet tried**: an update with real new tiles, and the copy back from discover.
+   * The update path was tested on the 9-tile test build
+     ([Updates through version directories](#updates-through-version-directories)).
+   * Fingerprints to the minute and `--accept_current` were tested end to end on synthetic tiles
+     (`tests/test_atl06t.py`), and dry-run on the full databases.
+   * The rsync step was tried only on a mock version.
 
 ## Code
 

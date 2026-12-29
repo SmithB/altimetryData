@@ -749,8 +749,25 @@ def tile_files(cycle_dir):
     return sorted(os.path.join(cycle_dir, n) for n in os.listdir(cycle_dir) if _TILE_RE.match(n))
 
 
+# A cycle's tiles are fingerprinted by the name, size, and mtime of every tile, the mtime to the minute: a copy that
+# keeps mtimes to the second or better (rsync -a, cp -p) has the fingerprint of the tiles it copies.  Versions
+# built before this scheme recorded mtimes to the nanosecond (no fingerprint_scheme in their version.json).
+FINGERPRINT_SCHEME = "name size mtime_minute"
+LEGACY_FINGERPRINT_SCHEME = "name size mtime_ns"
+NAMES_SIZES_SCHEME = "name size"                   # without the mtime: what --accept_current compares
+_FINGERPRINT_LINES = {
+    FINGERPRINT_SCHEME: lambda n, s, m: f"{n} {s} {m // 60_000_000_000}",
+    LEGACY_FINGERPRINT_SCHEME: lambda n, s, m: f"{n} {s} {m}",
+    NAMES_SIZES_SCHEME: lambda n, s, m: f"{n} {s}",
+}
+
+
 def cycle_fingerprint(cycle_dir):
-    """sha1 of the name, size, and mtime of every tile of a cycle, the tile count and bytes, and the newest mtime"""
+    """
+    the fingerprint of a cycle's tiles: 'sha1', of the name, size, and mtime (floored to the minute) of every tile;
+    'by_scheme', the sha1 in every scheme (FINGERPRINT_SCHEME, LEGACY_FINGERPRINT_SCHEME, NAMES_SIZES_SCHEME); the
+    tile count and bytes; and the newest mtime (ns)
+    """
     entries = []
     with os.scandir(cycle_dir) as it:
         for e in it:
@@ -758,9 +775,10 @@ def cycle_fingerprint(cycle_dir):
                 st = e.stat()
                 entries.append((e.name, st.st_size, st.st_mtime_ns))
     entries.sort()
-    h = hashlib.sha1("\n".join(f"{n} {s} {m}" for n, s, m in entries).encode()).hexdigest()
-    return {"sha1": h, "tiles": len(entries), "bytes": int(sum(e[1] for e in entries)),
-            "newest_mtime_ns": int(max((e[2] for e in entries), default=0))}
+    by_scheme = {k: hashlib.sha1("\n".join(f(*e) for e in entries).encode()).hexdigest()
+                 for k, f in _FINGERPRINT_LINES.items()}
+    return {"sha1": by_scheme[FINGERPRINT_SCHEME], "by_scheme": by_scheme, "tiles": len(entries),
+            "bytes": int(sum(e[1] for e in entries)), "newest_mtime_ns": int(max((e[2] for e in entries), default=0))}
 
 
 # ---------------------------------------------------------------------------------------------------------------

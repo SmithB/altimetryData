@@ -263,3 +263,100 @@ def test_cells_for_points_cover_an_area():
         assert np.all(np.diff(cells.astype(np.float64)) > 0)
         assert set(atl06t.cells_for_points(x, y, epsg, neighbors=False).tolist()) < set(cells.tolist())
     assert atl06t.cells_for_points([], [], 3413).size == 0
+
+
+SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "build_ATL06T.py")
+
+
+def _run_build(tiles, root, work, *extra):
+    import subprocess
+    import sys
+    repo = os.path.dirname(os.path.dirname(SCRIPT))
+    env = dict(os.environ, PYTHONPATH=repo + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    r = subprocess.run([sys.executable, SCRIPT, "--region", "Arctic", "--tiles", str(tiles), "--root", str(root),
+                        "--work", str(work), "--release", "007", "--allow_dirty", "--workers", "2", "--mem_gb", "2",
+                        "--keep_versions", "0", *extra], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    return r.stdout
+
+
+def _cycles_in(out, label):
+    import re
+    m = re.search(label + r": cycles \[([^\]]*)\]", out)
+    return [int(v) for v in m[1].split(",") if v.strip()]
+
+
+def _set_mtime(cycle_dir, t_s):
+    for f in atl06t.tile_files(str(cycle_dir)):
+        os.utime(f, ns=(int(t_s * 1e9),) * 2)
+
+
+def test_update_fingerprints_and_accept_current(tmp_path):
+    """build_ATL06T.py: tile mtimes compared to the minute, versions with nanosecond fingerprints, --accept_current"""
+    import time
+    rng = np.random.default_rng(5)
+    tiles, root, work = tmp_path / "tiles", tmp_path / "db", tmp_path / "work"
+    cdir = {c: tiles / f"cycle_{c:02d}" for c in (11, 12)}
+    for c, d in cdir.items():
+        d.mkdir(parents=True)
+        _fake_tile(str(d / "E-200000_N-2300000.h5"), c, 2000, rng)
+    t0 = (time.time() // 60) * 60 - 10 * 86400 + 5.25        # 5.25 s into a minute, ten days ago
+    for d in cdir.values():
+        _set_mtime(d, t0)
+    run = lambda *extra: _run_build(tiles, root, work, *extra)            # noqa: E731
+    run()
+    v1 = atl06t.read_version(str(root))
+    assert v1["fingerprint_scheme"] == atl06t.FINGERPRINT_SCHEME and v1["accepted_cycles"] == []
+    assert {c: v1["cycles"][c]["rows"] for c in ("11", "12")} == {"11": 1997, "12": 1997}
+    assert _cycles_in(run("--dry_run"), "to build") == []
+    # a copy that keeps mtimes to the second, or a touch within the minute: unchanged
+    _set_mtime(cdir[11], np.floor(t0))
+    assert _cycles_in(run("--dry_run"), "to build") == []
+    _set_mtime(cdir[11], t0 + 50)
+    assert _cycles_in(run("--dry_run"), "to build") == []
+    # another minute: changed
+    _set_mtime(cdir[11], t0 + 3600)
+    assert _cycles_in(run("--dry_run"), "to build") == [11]
+
+    # --accept_current: nothing is rebuilt; the new version is the old files, with the new fingerprint recorded
+    out = run("--accept_current")
+    assert _cycles_in(out, "accepted as built from these tiles") == [11] and _cycles_in(out, "to build") == []
+    v2 = atl06t.read_version(str(root))
+    assert v2["base_version"] == v1["version"] and v2["accepted_cycles"] == [11]
+    assert v2["cycles"]["11"]["fingerprint_accepted_in"] == v2["version"]
+    assert v2["cycles"]["11"]["built_in"] == v1["version"] and v2["rows"] == v1["rows"]
+    d1, d2 = atl06t.resolve(str(root), v1["version"]), atl06t.resolve(str(root))
+    names = sorted(n for n in os.listdir(d1) if n.endswith(".parquet"))
+    assert names and names == sorted(n for n in os.listdir(d2) if n.endswith(".parquet"))
+    assert all(os.stat(os.path.join(d1, n)).st_ino == os.stat(os.path.join(d2, n)).st_ino for n in names)
+    assert _cycles_in(run("--dry_run"), "to build") == []
+
+    # a version with nanosecond fingerprints and no names-and-sizes fingerprint (as built before the minute scheme)
+    vj = os.path.join(d2, "version.json")
+    with open(vj) as fh:
+        info = json.load(fh)
+    del info["fingerprint_scheme"]
+    for c, x in info["cycles"].items():
+        x["fingerprint"] = atl06t.cycle_fingerprint(str(cdir[int(c)]))["by_scheme"][atl06t.LEGACY_FINGERPRINT_SCHEME]
+        del x["fingerprint_names_sizes"]
+    with open(vj, "w") as fh:
+        json.dump(info, fh)
+    assert _cycles_in(run("--dry_run"), "to build") == []
+    _set_mtime(cdir[12], t0 + 30)                                     # changed to the nanosecond
+    assert _cycles_in(run("--dry_run"), "to build") == [12]
+    # accepted on tile count and bytes, for a version without names and sizes
+    out = run("--dry_run", "--accept_current")
+    assert _cycles_in(out, "accepted as built from these tiles") == [12] and _cycles_in(out, "to build") == []
+
+    # a tile of another size is not accepted: its cycle is rebuilt, in the same run
+    _fake_tile(str(cdir[12] / "E-200000_N-2300000.h5"), 12, 2100, rng)
+    _set_mtime(cdir[12], t0 + 7200)
+    out = run("--accept_current")
+    assert _cycles_in(out, "accepted as built from these tiles") == []
+    assert _cycles_in(out, "changed tile names or sizes \\(rebuilt\\)") == [12]
+    assert _cycles_in(out, "to build") == [12]
+    v3 = atl06t.read_version(str(root))
+    assert v3["fingerprint_scheme"] == atl06t.FINGERPRINT_SCHEME and v3["base_version"] == v2["version"]
+    assert v3["cycles"]["12"]["rows"] == 2097 and v3["cycles"]["12"]["built_in"] == v3["version"]
+    assert v3["cycles"]["11"]["fingerprint"] == atl06t.cycle_fingerprint(str(cdir[11]))["sha1"]
+    assert _cycles_in(run("--dry_run"), "to build") == []
