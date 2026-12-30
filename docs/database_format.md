@@ -12,6 +12,8 @@ under [Differences from atl06t](#differences-from-atl06t).
 {root}/{sensor}/{resolution}/index/{sensor}_{resolution}_{region}_{year}_granules.parquet   per-file granule index
 {root}/{sensor}/{resolution}/granule_index.parquet                         all files' granule indexes
 {root}/{sensor}/{resolution}/manifest.json
+{root}/README.md                                                           summary: databases, time, frames, reading
+{root}/database_format.md                                                  this document, copied by the build
 ```
 
 * `root` is `/Volumes/ice1/ben/oib_database/parquet`.
@@ -54,9 +56,10 @@ Each data file is a GeoParquet 1.1 file:
   `quantum` in the file metadata).
 * `cell_id` is computed from the inverse projection of the stored (rounded) x and y, so it can be recomputed
   exactly from the geometry.
-* File metadata key `altimetry_data` (JSON) records the sensor, region, year, CRS, frames, time reference, S2
-  levels, row count, quantization, (for reduced files) the reduction parameters, the code provenance (below),
-  the path of the file's granule index, and a description, units, and type for every column.
+* File metadata key `altimetry_data` (JSON) records the sensor, region, year, CRS, frames, time reference and
+  time conventions (`time`, see [Time](#time)), S2 levels, row count, quantization, (for reduced files) the
+  reduction parameters, the code provenance (below), the path of the file's granule index, and a description,
+  units, and type for every column.
 
 ### Column descriptions
 
@@ -75,9 +78,9 @@ seen by different readers:
 ### Provenance
 
 Every data, stats, and index file records `code` in its `altimetry_data` metadata: the repository URL, the
-commit, a link to the commit, the branch, and whether the working tree differed from the commit (`dirty`).  Data
-files also list `processing_commits`, the commits that processed their granules (from the per-granule status
-files; also the `code_commit` column of `granules.parquet`).  `process_granules.py` and `build_database.py`
+commit, a link to the commit, the branch, and whether the tracked files differed from the commit (`dirty`;
+untracked files are ignored).  Data files also list `processing_commits`, the commits that processed their
+granules (from the per-granule status files; also the `code_commit` column of `granules.parquet`).  `process_granules.py` and `build_database.py`
 refuse to run from uncommitted or unpushed code unless given `--allow_dirty`, in which case the commit is
 recorded with `dirty: true` (and a `-dirty` suffix in `processing_commits`).
 
@@ -113,8 +116,36 @@ lon, lat = db.unproject(*db.geometry_xy(t.column("geometry")), "Arctic")   # ITR
 | granule_id | uint32 | row of `granules.parquet`, the raw source granule |
 | source_index | uint32 | 0-based record number of the point in the raw granule (delta-encoded) |
 
-`delta_time` counts GPS seconds, so differences are true elapsed time across leap seconds.  For a pre-2018 point it
-is up to 13 s more negative than the UTC difference from 2018-01-01.
+### Time
+
+* `delta_time` is GPS seconds since 2018-01-01T00:00:00 UTC (the ATLAS SDP epoch, GPS second 1198800018), the
+  ICESat-2 `delta_time`.
+* It counts GPS seconds, so differences are true elapsed time across leap seconds.  GPS - UTC has been 18 s
+  since 2017-01-01, so from then on `delta_time` equals the UTC seconds since 2018-01-01.  An earlier point's
+  `delta_time` is more negative than its UTC difference from 2018-01-01 by the leap seconds in between: 2 s in
+  2014, 5 s in 2005, 10 s in the first half of 1993.
+* Values are rounded to multiples of 2^-14 s (61 us; the largest change is 0.03 ms).
+* Each point is in the data file of its UTC calendar year.
+* Conversions (`altimetryData.timeref`):
+  * `utc_datetime_from_delta_time(delta_time)`: UTC `datetime64[ns]`.  By hand, UTC = 1980-01-06T00:00:00 +
+    (`delta_time` + 1198800018 - (GPS - UTC)) s.
+  * `decimal_year_utc(delta_time)`: 2000 + UTC seconds since 2000-01-01 (leap seconds not counted) / (365.25 ×
+    86400 s), the decimal year of altimetryFit's `time` (which its tide correction passes to pyTMD as UTC).
+    From 2017 on it is 2018 + 0.5/365.25 + `delta_time` / (365.25 × 86400 s).
+  * `year_from_delta_time(delta_time)` = 2018 + `delta_time` / (365.25 × 86400 s) is only the epoch of the
+    reference-frame conversion; it is 12 h (plus the leap seconds) earlier than `decimal_year_utc`.
+* The source of each sensor's times (`timeref.SOURCE_TIME`):
+
+  | Sensor | Source of the time |
+  |:--|:--|
+  | ATM_wide, ATM_narrow | `time_hhmmss` of each shot (qi and HDF5 files): GPS time of day on the date in the file name |
+  | ICESat | `d_UTCTime_40`: UTC seconds since 2000-01-01T12:00:00, treated as UTC without leap seconds (±1 s ambiguity after the 2005 and 2008 leap seconds) |
+  | LVIS, LVIS_GH | `TIME`: UTC seconds of day on the date in the file name (times past midnight continue the day) |
+
+  Databases made elsewhere in this format add their sensors' sources (CS2_proc adds `CS2_POCA` and `CS2_swath`).
+* The same description is written as `time` in the `altimetry_data` metadata of every data and stats file and in
+  `manifest.json` (`timeref.time_metadata`), into the `delta_time` field's Arrow metadata (shorter), and into
+  `{root}/README.md`.
 
 ### ATM (`ATM_wide`, `ATM_narrow`)
 

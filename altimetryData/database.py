@@ -41,6 +41,7 @@ import pyproj
 from . import provenance, s2
 from . import schema as sc
 from .collections import REGIONS
+from . import timeref
 from .timeref import gps_to_utc_datetime, ATLAS_SDP_EPOCH_GPS
 
 PARTITION_LEVEL = 7
@@ -53,7 +54,7 @@ COMPRESSION_LEVEL = 9          # zstd level for the data files (partitions use t
 
 # Stored coordinates and times are rounded to binary grids far finer than any measurement precision, so the
 # low mantissa bits are zero and compress away.  Largest change: 0.5 mm in x or y, 0.03 ms in delta_time.
-QUANTUM = {"x": 2.0 ** -10, "y": 2.0 ** -10, "delta_time": 2.0 ** -14}
+QUANTUM = {"x": 2.0 ** -10, "y": 2.0 ** -10, "delta_time": timeref.DELTA_TIME_QUANTUM}
 
 
 def partition_level(sensor):
@@ -371,6 +372,7 @@ def build_database_file(root, sensor, resolution, region, year, work_root=None, 
                     "geometry": "x, y: EPSG projection of ITRF2020 latitude and longitude; no lat/lon columns",
                     "vertical_reference": "WGS84 ellipsoid, ITRF2020",
                     "time_reference": "delta_time: GPS seconds since 2018-01-01T00:00:00 UTC",
+                    "time": timeref.time_metadata(sensor),
                     "data_cell_level": DATA_LEVEL, "partition_cell_level": partition_level(sensor),
                     "quantum": QUANTUM,
                     "row_count": int(n_written), "row_groups": int(n_groups),
@@ -515,6 +517,7 @@ def build_stats(data_file, out_file, levels=STAT_LEVELS, min_rows=MIN_STAT_ROWS)
                         "row groups holding its rows (row_group_start..row_group_end), and {column}_min, _max, "
                         "_mean of each numeric column over the cell's rows; x and y come from the geometry, lat "
                         "and lon from its inverse projection (ITRF2020, degrees)"),
+        "time": timeref.time_metadata(meta["sensor"]),
         "code": provenance.code_info(),
     }
     schema = out_tables[0].schema.with_metadata({"altimetry_data": json.dumps(stats_meta)})

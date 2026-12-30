@@ -1,6 +1,7 @@
 """
 Provenance of the code that writes the database: the git repository, commit, and whether the working tree
-matched the commit.
+matched the commit.  Only tracked files count: untracked files (scratch scripts, notebooks) do not make the tree
+dirty, so a new module must be committed before the code that imports it is run for the database.
 
 Every data, stats, and index file records code_info() in its metadata; scripts/process_granules.py and
 scripts/build_database.py refuse to run from uncommitted or unpushed code (unless --allow_dirty), so the commit
@@ -36,7 +37,7 @@ def code_info():
         commit = _git("rev-parse", "HEAD")
         repository = _https(_git("remote", "get-url", "origin"))
         branch = _git("rev-parse", "--abbrev-ref", "HEAD")
-        dirty = bool(_git("status", "--porcelain", "--untracked-files=normal", "--", *CODE_PATHS))
+        dirty = bool(_git("status", "--porcelain", "--untracked-files=no", "--", *CODE_PATHS))
         pushed = bool(_git("branch", "-r", "--contains", commit))
     except (OSError, subprocess.CalledProcessError):
         return {"repository": None, "commit": None, "commit_url": None, "branch": None, "dirty": None,
