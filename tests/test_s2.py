@@ -42,3 +42,13 @@ def test_matches_s2sphere():
     for k in range(lon.size):
         ref = s2sphere.CellId.from_lat_lng(s2sphere.LatLng.from_degrees(lat[k], lon[k])).id()
         assert int(ids[k]) == ref
+
+
+def test_matches_s2geometry():
+    s2g = pytest.importorskip("s2geometry")
+    rng = np.random.default_rng(5)
+    lon = rng.uniform(-180, 180, 2000)
+    lat = np.degrees(np.arcsin(rng.uniform(-1, 1, 2000)))
+    for level in (7, 18, 30):
+        ref = [s2g.S2CellId(s2g.S2LatLng.FromDegrees(float(a), float(o))).parent(level).id() for a, o in zip(lat, lon)]
+        assert np.array_equal(s2.cell_ids(lon, lat, level), np.array(ref, dtype=np.uint64))

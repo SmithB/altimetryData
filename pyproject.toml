@@ -24,7 +24,8 @@ dependencies = [
 geo = ["geopandas"]
 s3 = ["boto3"]
 cli = ["pointCollection"]   # only scripts/reduce_ATM.py writes pointCollection indexedH5 output
-dev = ["pytest", "scipy", "s2sphere"]
+atl06t = ["s2geometry"]      # S2 coverings of boxes for atl06t.read_box (Google's bindings; cp310-abi3 wheels)
+dev = ["pytest", "scipy", "s2sphere", "s2geometry"]
 
 [tool.setuptools.packages.find]
 include = ["altimetryData*"]
